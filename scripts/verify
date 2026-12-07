@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Local CI gate. local-ci runs this before every push and every `gh pr merge`.
+# Works in a fresh clean checkout; needs no secrets, services or devices.
+#   ./scripts/verify
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONDONTWRITEBYTECODE=1
+
+start=$SECONDS
+summary=()
+failed=0
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+
+run() { # run <name> <command...>: record PASS/FAIL and keep going
+  local name=$1 t=$SECONDS; shift
+  printf '\n==> %s\n' "$name"
+  if "$@"; then summary+=("PASS  $name ($((SECONDS - t))s)")
+  else summary+=("FAIL  $name ($((SECONDS - t))s)"); failed=1; fi
+}
+skip() { printf '\nSKIP: %s (%s)\n' "$1" "$2"; summary+=("SKIP  $1 ($2)"); }
+
+hygiene() { python3 -I scripts/repo_checks.py "$@" | tee "$log"; }
+
+# A JDK for the plain-Java state tests: the bootstrap one, JAVA_HOME, PATH or mise.
+find_jdk() {
+  local d
+  for d in "$PWD/.tools/jdk" "${JAVA_HOME:-}" ~/.local/share/mise/installs/java/*/; do
+    [ -n "$d" ] && "${d%/}/bin/javac" -version >/dev/null 2>&1 && { echo "${d%/}"; return 0; }
+  done
+  if javac -version >/dev/null 2>&1; then
+    d=$(readlink -f "$(command -v javac)"); dirname "$(dirname "$d")"; return 0
+  fi
+  return 1
+}
+
+run "repo hygiene (links, size, secrets, shell, python)" hygiene
+while IFS= read -r line; do summary+=("SKIP  ${line#SKIP: }"); done < <(grep '^SKIP: ' "$log" || true)
+
+run "Python unit tests (bridge, native runner)" python3 -m unittest discover -s tests -v
+
+if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]; then
+  run "Node tests (bridge/t3_api.mjs)" node --test --test-concurrency=2 tests/test_t3_api.mjs
+else
+  skip "Node tests (bridge/t3_api.mjs)" "needs Node.js 22+"
+fi
+
+if jdk=$(find_jdk); then
+  run "Java DashboardState tests (JDK: $jdk)" env PATH="$jdk/bin:$PATH" bash scripts/test-state.sh
+else
+  skip "Java DashboardState tests" "no JDK; run scripts/bootstrap-tools.sh or 'mise install java@temurin-17'"
+fi
+
+skip "Android APK build (scripts/build.sh)" "needs the Android SDK that scripts/bootstrap-tools.sh downloads into .tools/"
+skip "native UI fixtures (scripts/test-native.py)" "needs an Android TV device"
+
+printf '\n== verify summary (%ss)\n' "$((SECONDS - start))"
+printf '  %s\n' "${summary[@]}"
+if [ "$failed" -ne 0 ]; then echo "verify: FAIL"; exit 1; fi
+echo "verify: PASS"
